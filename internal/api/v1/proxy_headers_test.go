@@ -1,6 +1,7 @@
 package v1
 
 import (
+	"encoding/json"
 	"net/http/httptest"
 	"testing"
 )
@@ -42,5 +43,30 @@ func TestApplyProxyQueryHeadersReferer(t *testing.T) {
 	applyProxyQueryHeaders(req, "")
 	if got := req.Header.Get("Referer"); got != "https://kwik.cx/" {
 		t.Fatalf("kwik referer = %q, want kwik.cx", got)
+	}
+}
+
+func TestApplyProxyQueryHeadersForSubtitleFetch(t *testing.T) {
+	headers, err := json.Marshal(map[string]string{
+		"Accept":     defaultAnimeSubtitleAccept,
+		"Referer":    "https://megaplay.buzz/",
+		"User-Agent": defaultAnimeSubtitleUserAgent,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req := httptest.NewRequest("GET", "https://cdn.example/episode.vtt", nil)
+	applyProxyQueryHeaders(req, string(headers))
+
+	for name, want := range map[string]string{
+		"Accept":          defaultAnimeSubtitleAccept,
+		"Accept-Encoding": "identity",
+		"Referer":         "https://megaplay.buzz/",
+		"User-Agent":      defaultAnimeSubtitleUserAgent,
+	} {
+		if got := req.Header.Get(name); got != want {
+			t.Errorf("%s = %q, want %q", name, got, want)
+		}
 	}
 }

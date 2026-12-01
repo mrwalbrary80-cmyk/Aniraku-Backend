@@ -1,4 +1,3 @@
-
 package api
 
 import (
@@ -83,6 +82,7 @@ func NewRouter(cfg *config.Config, log zerolog.Logger) (*chi.Mux, *middleware.Ra
 
 		r.With(middleware.CacheShort).Get("/api/v1/anime/{id}", h.GetAnime)
 		r.With(middleware.CacheShort).Get("/api/v1/anime/{id}/episodes", h.GetEpisodes)
+		r.Get("/api/v1/anime/{id}/subtitles", h.GetAnimeSubtitles)
 		r.With(middleware.CacheShort).Get("/api/v1/anime/{id}/track", h.GetAnimeTrack)
 		r.With(middleware.CacheShort).Get("/api/v1/anime/{id}/logo", h.GetAnimeLogo)
 		r.With(middleware.CacheShort).Get("/api/v1/anime/{id}/similar", h.GetSimilar)

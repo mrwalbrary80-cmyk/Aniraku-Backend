@@ -29,6 +29,9 @@ services:
         sync: false
       - key: ANIRAKU_OAUTH_STATE_SECRET
         sync: false
+      # Set to the public Anime SDK Subtitle Server URL after its first deploy.
+      - key: ANIME_SDK_BASE_URL
+        sync: false
       # Rate limiting keys on the client IP. Behind Render's proxy the socket
       # peer is that proxy, so without trusted CIDRs every visitor shares one
       # rate-limit bucket. Render does not publish stable proxy CIDRs; set

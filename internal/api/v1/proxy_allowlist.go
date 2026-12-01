@@ -39,6 +39,7 @@ var defaultCDNSuffixes = []string{
 	"megavid.buzz", "megavid.se",
 	// MegaPlay file host + subtitle host
 	"vidnest.fun", "new.vidnest.fun", "megaplay.shiora.top", "stellarfrontier.world",
+	"distantdaydreams.org",
 	// Zoko dramahot CDN (kept: still served by zoko)
 	"hls.dramahot.top",
 	// Wix-hosted video (repackager.wixmp.com)
