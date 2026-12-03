@@ -28,6 +28,7 @@ func TestIsAllowedProxyHost(t *testing.T) {
 		"a1.mp4upload.com",
 		"vidtub.kotocdn.site",
 		"vivibebe.site",
+		"dl.subdl.com",
 	}
 	blocked := []string{
 		"example.com",

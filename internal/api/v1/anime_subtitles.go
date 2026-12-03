@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,6 +35,7 @@ type animeSDKSubtitle struct {
 	Label    string `json:"label"`
 	Language string `json:"language"`
 	Format   string `json:"format"`
+	Encoding string `json:"encoding"`
 }
 
 type animeSDKTracks struct {
@@ -59,6 +61,15 @@ func (h *Handlers) GetAnimeSubtitles(w http.ResponseWriter, r *http.Request) {
 	if err != nil || episode <= 0 {
 		h.respondError(w, http.StatusBadRequest, "invalid episode")
 		return
+	}
+	var season *int
+	if rawSeason := strings.TrimSpace(r.URL.Query().Get("season")); rawSeason != "" {
+		value, parseErr := strconv.Atoi(rawSeason)
+		if parseErr != nil || value < 0 {
+			h.respondError(w, http.StatusBadRequest, "invalid season")
+			return
+		}
+		season = &value
 	}
 
 	baseURL, err := animeSDKBaseURL()
@@ -95,37 +106,86 @@ func (h *Handlers) GetAnimeSubtitles(w http.ResponseWriter, r *http.Request) {
 			)
 		}(provider)
 	}
+	subdlResult := make(chan animeSubtitleProviderResult, 1)
+	go func() {
+		subdlResult <- h.fetchAndVerifySubDLSubtitleProvider(
+			ctx,
+			r,
+			baseURL,
+			animeID,
+			episode,
+			season,
+		)
+	}()
+	wyzieTracksResult := make(chan animeSDKTrackLookupResult, 1)
+	go func() {
+		tracks, status, lookupErr := h.requestAnimeSDKWyzieTracks(
+			ctx,
+			baseURL,
+			animeID,
+			episode,
+			season,
+		)
+		wyzieTracksResult <- animeSDKTrackLookupResult{
+			tracks: tracks,
+			status: status,
+			err:    lookupErr,
+		}
+	}()
 
 	failedRequests := 0
+	var currentSubtitles []readyAnimeSubtitle
 	for received := 0; received < len(providers); received++ {
 		select {
 		case result := <-results:
 			if result.failed {
 				failedRequests++
 			}
-			if len(result.subtitles) > 0 {
+			if hasArabicAnimeSubtitle(result.subtitles) {
 				cancel()
-				h.respondJSON(w, http.StatusOK, map[string]any{
-					"animeId":   animeID,
-					"episode":   episode,
-					"subtitles": result.subtitles,
-				})
+				respondReadyAnimeSubtitles(h, w, animeID, episode, result.subtitles)
 				return
 			}
+			currentSubtitles = append(currentSubtitles, result.subtitles...)
 		case <-ctx.Done():
 			h.respondError(w, http.StatusGatewayTimeout, "subtitle source verification timed out")
 			return
 		}
 	}
-	if failedRequests == len(providers) {
+
+	select {
+	case result := <-subdlResult:
+		if result.failed {
+			failedRequests++
+		}
+		if hasArabicAnimeSubtitle(result.subtitles) {
+			currentSubtitles = append(currentSubtitles, result.subtitles...)
+		}
+	case <-ctx.Done():
+		h.respondError(w, http.StatusGatewayTimeout, "subtitle source verification timed out")
+		return
+	}
+
+	if !hasArabicAnimeSubtitle(currentSubtitles) {
+		var lookup animeSDKTrackLookupResult
+		select {
+		case lookup = <-wyzieTracksResult:
+		case <-ctx.Done():
+			h.respondError(w, http.StatusGatewayTimeout, "subtitle source verification timed out")
+			return
+		}
+		result := h.verifyAndCacheWyzieSubtitleTracks(ctx, r, baseURL, lookup)
+		if result.failed {
+			failedRequests++
+		}
+		currentSubtitles = append(currentSubtitles, result.subtitles...)
+	}
+
+	if failedRequests == len(providers)+2 {
 		h.respondError(w, http.StatusBadGateway, "anime SDK subtitle lookup failed")
 		return
 	}
-	h.respondJSON(w, http.StatusOK, map[string]any{
-		"animeId":   animeID,
-		"episode":   episode,
-		"subtitles": []readyAnimeSubtitle{},
-	})
+	respondReadyAnimeSubtitles(h, w, animeID, episode, currentSubtitles)
 }
 
 type animeSDKSubtitleCandidate struct {
@@ -138,6 +198,47 @@ type animeSDKSubtitleCandidate struct {
 type animeSubtitleProviderResult struct {
 	subtitles []readyAnimeSubtitle
 	failed    bool
+}
+
+type animeSDKTrackLookupResult struct {
+	tracks animeSDKTracks
+	status int
+	err    error
+}
+
+func respondReadyAnimeSubtitles(
+	h *Handlers,
+	w http.ResponseWriter,
+	animeID, episode int,
+	subtitles []readyAnimeSubtitle,
+) {
+	unique := make([]readyAnimeSubtitle, 0, len(subtitles))
+	seen := make(map[string]struct{}, len(subtitles))
+	for _, subtitle := range subtitles {
+		if _, exists := seen[subtitle.URL]; exists {
+			continue
+		}
+		seen[subtitle.URL] = struct{}{}
+		unique = append(unique, subtitle)
+	}
+	sort.SliceStable(unique, func(i, j int) bool {
+		return isArabicSubtitleLanguage(unique[i].Language) &&
+			!isArabicSubtitleLanguage(unique[j].Language)
+	})
+	h.respondJSON(w, http.StatusOK, map[string]any{
+		"animeId":   animeID,
+		"episode":   episode,
+		"subtitles": unique,
+	})
+}
+
+func hasArabicAnimeSubtitle(subtitles []readyAnimeSubtitle) bool {
+	for _, subtitle := range subtitles {
+		if isArabicSubtitleLanguage(subtitle.Language) {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *Handlers) fetchAndVerifyAnimeSubtitleProvider(
@@ -157,7 +258,43 @@ func (h *Handlers) fetchAndVerifyAnimeSubtitleProvider(
 		h.log.Warn().Int("status", status).Str("provider", provider).Msg("anime SDK subtitle lookup rejected")
 		return animeSubtitleProviderResult{failed: failed}
 	}
+	return h.verifyAndProxyAnimeSDKTracks(ctx, r, tracks, provider, false)
+}
 
+func (h *Handlers) fetchAndVerifySubDLSubtitleProvider(
+	ctx context.Context,
+	r *http.Request,
+	baseURL *url.URL,
+	animeID, episode int,
+	season *int,
+) animeSubtitleProviderResult {
+	tracks, status, fetchErr := h.requestAnimeSDKSubDLTracks(
+		ctx,
+		baseURL,
+		animeID,
+		episode,
+		season,
+	)
+	if fetchErr != nil {
+		h.log.Warn().Err(fetchErr).Str("provider", "subdl").Msg("SubDL subtitle lookup failed")
+		return animeSubtitleProviderResult{failed: true}
+	}
+	if status != http.StatusOK {
+		failed := status == http.StatusUnauthorized || status == http.StatusForbidden ||
+			status == http.StatusTooManyRequests || status >= http.StatusInternalServerError
+		h.log.Warn().Int("status", status).Str("provider", "subdl").Msg("SubDL subtitle lookup rejected")
+		return animeSubtitleProviderResult{failed: failed}
+	}
+	return h.verifyAndProxyAnimeSDKTracks(ctx, r, tracks, "subdl", true)
+}
+
+func (h *Handlers) verifyAndProxyAnimeSDKTracks(
+	ctx context.Context,
+	r *http.Request,
+	tracks animeSDKTracks,
+	provider string,
+	arabicOnly bool,
+) animeSubtitleProviderResult {
 	candidates := make([]animeSDKSubtitleCandidate, 0, len(tracks.Subtitles))
 	for _, track := range tracks.Subtitles {
 		rawURL, headers := unwrapAnimeSDKProxyURL(track.URL, tracks.Headers)
@@ -186,6 +323,9 @@ func (h *Handlers) fetchAndVerifyAnimeSubtitleProvider(
 			candidate := candidates[index]
 			format, language, ok := h.verifyAnimeSubtitle(ctx, candidate)
 			if !ok {
+				return
+			}
+			if arabicOnly && language != "ar" {
 				return
 			}
 			headersJSON, marshalErr := json.Marshal(candidate.headers)
@@ -251,6 +391,55 @@ func (h *Handlers) requestAnimeSDKTracks(
 	query.Set("language", "sub")
 	endpoint.RawQuery = query.Encode()
 
+	return h.requestAnimeSDKTrackEndpoint(ctx, baseURL, endpoint)
+}
+
+func (h *Handlers) requestAnimeSDKSubDLTracks(
+	ctx context.Context,
+	baseURL *url.URL,
+	animeID, episode int,
+	season *int,
+) (animeSDKTracks, int, error) {
+	endpoint := *baseURL
+	endpoint.Path = strings.TrimRight(endpoint.Path, "/") + "/meta/subtitles"
+	query := endpoint.Query()
+	query.Set("provider", "anilist")
+	query.Set("id", "anilist:"+strconv.Itoa(animeID))
+	query.Set("episode", strconv.Itoa(episode))
+	query.Set("subtitleProvider", "subdl")
+	if season != nil {
+		query.Set("season", strconv.Itoa(*season))
+	}
+	endpoint.RawQuery = query.Encode()
+	return h.requestAnimeSDKTrackEndpoint(ctx, baseURL, endpoint)
+}
+
+func (h *Handlers) requestAnimeSDKWyzieTracks(
+	ctx context.Context,
+	baseURL *url.URL,
+	animeID, episode int,
+	season *int,
+) (animeSDKTracks, int, error) {
+	endpoint := *baseURL
+	endpoint.Path = strings.TrimRight(endpoint.Path, "/") + "/meta/subtitles"
+	query := endpoint.Query()
+	query.Set("provider", "anilist")
+	query.Set("id", "anilist:"+strconv.Itoa(animeID))
+	query.Set("episode", strconv.Itoa(episode))
+	query.Set("subtitleProvider", "wyzie")
+	query.Set("language", "ar")
+	if season != nil {
+		query.Set("season", strconv.Itoa(*season))
+	}
+	endpoint.RawQuery = query.Encode()
+	return h.requestAnimeSDKTrackEndpoint(ctx, baseURL, endpoint)
+}
+
+func (h *Handlers) requestAnimeSDKTrackEndpoint(
+	ctx context.Context,
+	baseURL *url.URL,
+	endpoint url.URL,
+) (animeSDKTracks, int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
 		return animeSDKTracks{}, 0, err
@@ -440,6 +629,17 @@ func isArabicSubtitleLanguage(value string) bool {
 		}
 	}
 	return strings.Contains(value, "العربية")
+}
+
+func isEnglishSubtitleLanguage(value string) bool {
+	value = strings.ToLower(strings.TrimSpace(value))
+	for _, alias := range []string{"en", "eng", "english"} {
+		if value == alias || strings.HasPrefix(value, alias+" ") ||
+			strings.HasPrefix(value, alias+"(") || strings.HasPrefix(value, alias+"-") {
+			return true
+		}
+	}
+	return false
 }
 
 func subtitleContentHasCues(content []byte) bool {

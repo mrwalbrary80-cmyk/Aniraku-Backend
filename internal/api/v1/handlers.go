@@ -45,12 +45,13 @@ type Handlers struct {
 	// segments mid-transfer and the browser sees ERR_INCOMPLETE_CHUNKED_ENCODING.
 	// Boundaries for these clients: 15s dial timeout, 30s response-header
 	// timeout (h1), and the proxy request's context (client disconnect).
-	proxyH2Client     *http.Client
-	proxyH1Client     *http.Client
-	proxyHTTPClient   *http.Client
-	proxyGoTLSClient  *http.Client
-	proxyGoTLS4Client *http.Client
-	keyCache          sync.Map
+	proxyH2Client      *http.Client
+	proxyH1Client      *http.Client
+	proxyHTTPClient    *http.Client
+	proxyGoTLSClient   *http.Client
+	proxyGoTLS4Client  *http.Client
+	keyCache           sync.Map
+	wyzieSubtitleFiles wyzieSubtitleFileCache
 	// Browse/trending cache with TTL
 	browseCache    sync.Map
 	browseCacheTTL time.Duration

@@ -1,3 +1,4 @@
+
 package v1
 
 import (
@@ -283,6 +284,94 @@ func TestGetAnimeSubtitlesForwardsAnikotoHeaders(t *testing.T) {
 	if forwardedHeaders["User-Agent"] != "anikoto-provider-agent" ||
 		forwardedHeaders["Referer"] != "https://megaplay.buzz/" {
 		t.Fatalf("Anikoto headers were not preserved: %+v", forwardedHeaders)
+	}
+}
+
+func TestGetAnimeSubtitlesFallsBackToSubDLForArabicAfterExistingSources(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/meta/tracks", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(animeSDKTracks{
+			Subtitles: []animeSDKSubtitle{
+				{URL: testServerURL(r, "/english.vtt"), Label: "English", Language: "en", Format: "vtt"},
+			},
+		})
+	})
+	mux.HandleFunc("/english.vtt", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\n"))
+	})
+	mux.HandleFunc("/meta/subtitles", func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+
+		// Wyzie is queried separately; it returns no tracks in this SubDL test.
+		if query.Get("subtitleProvider") == "wyzie" {
+			_ = json.NewEncoder(w).Encode(animeSDKTracks{})
+			return
+		}
+
+		if query.Get("provider") != "anilist" ||
+			query.Get("id") != "anilist:21" ||
+			query.Get("episode") != "3" ||
+			query.Get("season") != "2" ||
+			query.Get("subtitleProvider") != "subdl" {
+			t.Errorf("unexpected SubDL lookup query: %s", r.URL.RawQuery)
+		}
+		_ = json.NewEncoder(w).Encode(animeSDKTracks{
+			Subtitles: []animeSDKSubtitle{
+				{
+					URL:      testServerURL(r, "/subdl.srt"),
+					Label:    "Arabic release",
+					Language: "ar",
+					Format:   "srt",
+				},
+			},
+		})
+	})
+	mux.HandleFunc("/subdl.srt", func(w http.ResponseWriter, r *http.Request) {
+		if got := r.Header.Get("Range"); got != "bytes=0-65535" {
+			t.Errorf("SubDL verification Range = %q", got)
+		}
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write([]byte("1\n00:00:01,000 --> 00:00:02,000\nمرحبا\n"))
+	})
+	sdkServer := httptest.NewServer(mux)
+	defer sdkServer.Close()
+	t.Setenv(animeSDKBaseURLEnv, sdkServer.URL)
+
+	handler := &Handlers{httpClient: sdkServer.Client(), log: zerolog.Nop()}
+	router := chi.NewRouter()
+	router.Get("/api/v1/anime/{id}/subtitles", handler.GetAnimeSubtitles)
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, httptest.NewRequest(
+		http.MethodGet,
+		"/api/v1/anime/21/subtitles?episode=3&season=2",
+		nil,
+	))
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", recorder.Code, recorder.Body.String())
+	}
+	var response struct {
+		Subtitles []readyAnimeSubtitle `json:"subtitles"`
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if len(response.Subtitles) != 2 {
+		t.Fatalf("got %d subtitles; want existing English plus SubDL Arabic: %+v", len(response.Subtitles), response.Subtitles)
+	}
+	if response.Subtitles[0].Provider != "subdl" || response.Subtitles[0].Language != "ar" {
+		t.Fatalf("SubDL Arabic track was not prioritized: %+v", response.Subtitles)
+	}
+	if response.Subtitles[1].Language != "en" {
+		t.Fatalf("existing provider track was not preserved: %+v", response.Subtitles)
+	}
+	proxyURL, err := url.Parse(response.Subtitles[0].URL)
+	if err != nil || proxyURL.Path != "/api/v1/proxy" {
+		t.Fatalf("SubDL track is not routed through Backend proxy: %q", response.Subtitles[0].URL)
+	}
+	if got := proxyURL.Query().Get("url"); !strings.HasSuffix(got, "/subdl.srt") {
+		t.Fatalf("SubDL proxy target = %q", got)
 	}
 }
 

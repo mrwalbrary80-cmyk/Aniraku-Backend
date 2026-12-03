@@ -415,6 +415,23 @@ func (h *Handlers) Proxy(w http.ResponseWriter, r *http.Request) { // Default: n
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 	}
 
+	if cacheID := strings.TrimSpace(r.URL.Query().Get("subtitle")); cacheID != "" {
+		content, format, ok := h.wyzieSubtitleFiles.getByID(cacheID)
+		if !ok {
+			h.respondError(w, http.StatusNotFound, "subtitle cache entry expired or not found")
+			return
+		}
+		w.Header().Set("Content-Type", wyzieSubtitleProxyContentType(format))
+		w.Header().Set("Content-Length", strconv.Itoa(len(content)))
+		w.Header().Set("Cache-Control", "public, max-age=1800")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusOK)
+		if r.Method != http.MethodHead {
+			_, _ = w.Write(content)
+		}
+		return
+	}
+
 	// Opaque-link route (PROXY_LINK_KEY): the client holds /proxy?k=<token>
 	// instead of raw provider URLs + scraper cookies. Resolves server-side
 	// into the raw URL + sealed headers, then flows through the normal
